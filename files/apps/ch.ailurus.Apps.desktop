@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=App-Quellen
+GenericName=Installierte Programme nach Quelle
+Comment=Zeigt auf einen Blick, ob Programme aus Flatpak, Distrobox, Homebrew oder dem Basis-System stammen
+Exec=home-os-apps
+Icon=ch.ailurus.Apps
+Terminal=false
+Type=Application
+Categories=System;Utility;PackageManager;
+Keywords=flatpak;distrobox;brew;homebrew;rpm;ostree;apps;programme;pakete;quellen;aurora;ailurus;
+StartupNotify=true
+StartupWMClass=ch.ailurus.Apps

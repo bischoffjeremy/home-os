@@ -10,6 +10,9 @@ modules:
         - passwd
         - wireguard-tools
         - podman-compose
+        - python3-gobject
+        - gtk4
+        - libadwaita
 
   # --- Shared desktop configs (identical on both devices) ---
   #     CH keyboard (X11 + vconsole), de_CH locale, Europe/Zurich timezone, wallpaper.
@@ -33,6 +36,13 @@ modules:
       # default panel; plasma-apply-wallpaperimage only touches the wallpaper.
       - source: set-default-wallpaper.service
         destination: /usr/lib/systemd/user/set-default-wallpaper.service
+      # Unified GUI app overview (Flatpak, Distrobox, Homebrew, System/RPM)
+      - source: apps/home-os-apps
+        destination: /usr/bin/home-os-apps
+      - source: apps/ch.ailurus.Apps.desktop
+        destination: /usr/share/applications/ch.ailurus.Apps.desktop
+      - source: apps/ch.ailurus.Apps.svg
+        destination: /usr/share/icons/hicolor/scalable/apps/ch.ailurus.Apps.svg
 
   # --- Shared system tweaks ---
   - type: script
@@ -49,6 +59,8 @@ modules:
       #   - lockscreen: system default via kwriteconfig6 (kscreenlockerrc is a
       #     plain config, not the shell layout -> safe to merge a key into it)
       - systemctl --global enable set-default-wallpaper.service
+      - chmod 0755 /usr/bin/home-os-apps
+      - gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true
       - kwriteconfig6 --file /etc/xdg/kscreenlockerrc --group Greeter --group Wallpaper --group org.kde.image --group General --key Image "file:///usr/share/backgrounds/default.jxl"
       - echo "Shared customizations applied."
 

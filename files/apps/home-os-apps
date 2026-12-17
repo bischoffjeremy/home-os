@@ -1,0 +1,1032 @@
+#!/usr/bin/env python3
+"""
+App-Quellen (ch.ailurus.Apps)
+Einheitliche GTK4/Libadwaita-Übersicht für Ailurus OS / Aurora (Universal Blue):
+Zeigt auf einen Blick, ob Programme aus Flatpak, Distrobox, Homebrew oder dem
+OSTree-Basissystem (RPM) stammen – inklusive Suche, Filter und Direktaktionen.
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+
+APP_ID = "ch.ailurus.Apps"
+
+SOURCE_META = {
+    "flatpak": ("Flatpak", "badge-flatpak"),
+    "distrobox": ("Distrobox", "badge-distrobox"),
+    "brew": ("Homebrew", "badge-brew"),
+    "system": ("System / RPM", "badge-system"),
+    "local": ("Lokal", "badge-local"),
+}
+
+
+@dataclass
+class AppEntry:
+    name: str
+    source: str  # flatpak | distrobox | brew | system | local
+    identifier: str
+    version: str = ""
+    summary: str = ""
+    badge_text: str = ""
+    icon_name: str = "application-x-executable"
+    desktop_file: str = ""
+    exec_cmd: str = ""
+    data_dir: str = ""
+    container_name: str = ""
+    container_running: bool = False
+    scope_detail: str = ""
+    is_cli_pkg: bool = False
+    search_blob: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        parts = [
+            self.name,
+            self.source,
+            self.identifier,
+            self.version,
+            self.summary,
+            self.badge_text,
+            self.container_name,
+            self.exec_cmd,
+            self.scope_detail,
+        ]
+        self.search_blob = " ".join(p for p in parts if p).lower()
+
+
+def parse_desktop_file(path: str) -> dict[str, str]:
+    """Fast, fault-tolerant reader for the [Desktop Entry] section."""
+    data: dict[str, str] = {}
+    in_entry = False
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("["):
+                    if in_entry:
+                        break
+                    in_entry = line == "[Desktop Entry]"
+                    continue
+                if in_entry and "=" in line:
+                    k, v = line.split("=", 1)
+                    data[k.strip()] = v.strip()
+    except OSError:
+        return {}
+    return data
+
+
+def localized_field(entry: dict[str, str], key: str) -> str:
+    for lang in ("de_CH", "de", ""):
+        k = f"{key}[{lang}]" if lang else key
+        if entry.get(k):
+            return entry[k]
+    return ""
+
+
+def collect_flatpaks() -> list[AppEntry]:
+    entries: list[AppEntry] = []
+    if not shutil.which("flatpak"):
+        return entries
+
+    try:
+        res = subprocess.run(
+            [
+                "flatpak",
+                "list",
+                "--app",
+                "--columns=name,application,version,branch,installation,origin",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+    except Exception:
+        return entries
+
+    home = Path.home()
+    for line in res.stdout.splitlines():
+        if not line.strip():
+            continue
+        cols = line.split("\t")
+        if len(cols) < 2:
+            continue
+        name = cols[0].strip()
+        app_id = cols[1].strip()
+        version = cols[2].strip() if len(cols) > 2 else ""
+        branch = cols[3].strip() if len(cols) > 3 else ""
+        installation = cols[4].strip() if len(cols) > 4 else "system"
+        origin = cols[5].strip() if len(cols) > 5 else "flathub"
+
+        desktop_candidates = [
+            home / f".local/share/flatpak/exports/share/applications/{app_id}.desktop",
+            Path(f"/var/lib/flatpak/exports/share/applications/{app_id}.desktop"),
+        ]
+        desktop_file = ""
+        icon_name = app_id
+        summary = ""
+        exec_cmd = f"flatpak run {app_id}"
+
+        for cand in desktop_candidates:
+            if cand.is_file():
+                desktop_file = str(cand)
+                d = parse_desktop_file(desktop_file)
+                name = localized_field(d, "Name") or name
+                summary = localized_field(d, "Comment") or localized_field(d, "GenericName")
+                icon_name = d.get("Icon", app_id) or app_id
+                exec_cmd = d.get("Exec", exec_cmd)
+                break
+
+        data_dir = str(home / ".var" / "app" / app_id)
+        badge = "Flatpak" if installation == "system" else f"Flatpak · {installation}"
+        scope = f"Flatpak ({installation}, {origin}" + (f", {branch})" if branch else ")")
+
+        entries.append(
+            AppEntry(
+                name=name or app_id,
+                source="flatpak",
+                identifier=app_id,
+                version=version,
+                summary=summary,
+                badge_text=badge,
+                icon_name=icon_name,
+                desktop_file=desktop_file,
+                exec_cmd=exec_cmd,
+                data_dir=data_dir,
+                scope_detail=scope,
+            )
+        )
+    return entries
+
+
+def get_distrobox_states() -> dict[str, tuple[str, str]]:
+    """Returns {container_name: (state, image)} from podman."""
+    states: dict[str, tuple[str, str]] = {}
+    if not shutil.which("podman"):
+        return states
+    try:
+        res = subprocess.run(
+            [
+                "podman",
+                "ps",
+                "-a",
+                "--filter",
+                "label=manager=distrobox",
+                "--format",
+                "{{.Names}}\t{{.State}}\t{{.Image}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        for line in res.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                states[parts[0].strip()] = (
+                    parts[1].strip().lower(),
+                    parts[2].strip() if len(parts) > 2 else "",
+                )
+    except Exception:
+        pass
+    return states
+
+
+def collect_user_and_distrobox_apps(
+    box_states: dict[str, tuple[str, str]]
+) -> tuple[list[AppEntry], list[AppEntry]]:
+    distrobox_entries: list[AppEntry] = []
+    local_entries: list[AppEntry] = []
+    seen_containers_as_shell: set[str] = set()
+
+    user_apps_dir = Path.home() / ".local/share/applications"
+    if user_apps_dir.is_dir():
+        for p in sorted(user_apps_dir.glob("*.desktop")):
+            d = parse_desktop_file(str(p))
+            if not d or d.get("Type") != "Application":
+                continue
+            if d.get("Hidden", "").lower() == "true":
+                continue
+
+            exec_cmd = d.get("Exec", "")
+            raw_name = localized_field(d, "Name") or p.stem
+            summary = localized_field(d, "Comment") or localized_field(d, "GenericName")
+            icon_name = d.get("Icon", "application-x-executable")
+
+            # Distrobox exported app or container launcher?
+            if "distrobox-enter" in exec_cmd or "distrobox enter" in exec_cmd:
+                container = ""
+                m = re.search(r"distrobox-enter\s+(?:-T\s+)?-n\s+([^\s]+)", exec_cmd)
+                is_shell_launcher = False
+                if m:
+                    container = m.group(1).strip("\"'")
+                else:
+                    m2 = re.search(r"distrobox\s+enter\s+([^\s]+)", exec_cmd)
+                    if m2:
+                        container = m2.group(1).strip("\"'")
+                        is_shell_launcher = True
+
+                clean_name = re.sub(
+                    r"\s*\(on\s+" + re.escape(container) + r"\)\s*$",
+                    "",
+                    raw_name,
+                    flags=re.IGNORECASE,
+                )
+                clean_summary = re.sub(
+                    r"\s*\(on\s+" + re.escape(container) + r"\)\s*$",
+                    "",
+                    summary,
+                    flags=re.IGNORECASE,
+                )
+
+                state, image = box_states.get(container, ("unknown", ""))
+                running = state == "running"
+                dot = "●" if running else "○"
+                badge = f"{dot} Distrobox · {container}" if container else "Distrobox"
+
+                if is_shell_launcher:
+                    seen_containers_as_shell.add(container)
+                    clean_name = f"Container: {container}"
+                    clean_summary = f"Distrobox-Terminal ({state})" + (
+                        f" · {image}" if image else ""
+                    )
+
+                scope = f"Distrobox-Container „{container}“ ({state})" + (
+                    f" · {image}" if image else ""
+                )
+                distrobox_entries.append(
+                    AppEntry(
+                        name=clean_name,
+                        source="distrobox",
+                        identifier=p.stem,
+                        summary=clean_summary,
+                        badge_text=badge,
+                        icon_name=icon_name,
+                        desktop_file=str(p),
+                        exec_cmd=exec_cmd,
+                        container_name=container,
+                        container_running=running,
+                        scope_detail=scope,
+                    )
+                )
+            else:
+                if d.get("NoDisplay", "").lower() == "true":
+                    continue
+                # Skip our own local test shortcut if system one also exists
+                if p.name == f"{APP_ID}.desktop" and Path(
+                    f"/usr/share/applications/{APP_ID}.desktop"
+                ).is_file():
+                    continue
+                local_entries.append(
+                    AppEntry(
+                        name=raw_name,
+                        source="local",
+                        identifier=p.stem,
+                        summary=summary,
+                        badge_text="Lokal (~/.local)",
+                        icon_name=icon_name,
+                        desktop_file=str(p),
+                        exec_cmd=exec_cmd,
+                        scope_detail="Lokaler Desktop-Starter (~/.local/share/applications)",
+                    )
+                )
+
+    # Add any distrobox containers that have no .desktop launcher at all
+    for cname, (state, image) in sorted(box_states.items()):
+        if cname not in seen_containers_as_shell:
+            running = state == "running"
+            dot = "●" if running else "○"
+            distrobox_entries.append(
+                AppEntry(
+                    name=f"Container: {cname}",
+                    source="distrobox",
+                    identifier=cname,
+                    summary=f"Distrobox-Container ({state})" + (f" · {image}" if image else ""),
+                    badge_text=f"{dot} Distrobox · {cname}",
+                    icon_name="utilities-terminal",
+                    exec_cmd=f"distrobox enter {cname}",
+                    container_name=cname,
+                    container_running=running,
+                    scope_detail=f"Distrobox-Container „{cname}“ ({state}) · {image}",
+                )
+            )
+
+    return distrobox_entries, local_entries
+
+
+def collect_homebrew() -> list[AppEntry]:
+    entries: list[AppEntry] = []
+    cellar_roots = [
+        Path("/home/linuxbrew/.linuxbrew/Cellar"),
+        Path.home() / ".linuxbrew/Cellar",
+    ]
+    brew_bin = Path("/home/linuxbrew/.linuxbrew/bin")
+
+    for cellar in cellar_roots:
+        if not cellar.is_dir():
+            continue
+        for formula_dir in sorted(cellar.iterdir()):
+            if not formula_dir.is_dir() or formula_dir.name.startswith("."):
+                continue
+            versions = sorted(
+                [v for v in formula_dir.iterdir() if v.is_dir()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if not versions:
+                continue
+            latest = versions[0]
+            ver = latest.name
+            desc = ""
+            rb_files = list((latest / ".brew").glob("*.rb"))
+            if rb_files:
+                try:
+                    txt = rb_files[0].read_text(encoding="utf-8", errors="replace")
+                    m = re.search(r'^\s*desc\s+"([^"]+)"', txt, re.MULTILINE)
+                    if m:
+                        desc = m.group(1)
+                except OSError:
+                    pass
+
+            bin_candidate = brew_bin / formula_dir.name
+            cmd_path = str(bin_candidate) if bin_candidate.exists() else str(latest)
+
+            entries.append(
+                AppEntry(
+                    name=formula_dir.name,
+                    source="brew",
+                    identifier=f"brew:{formula_dir.name}",
+                    version=ver,
+                    summary=desc or "Homebrew CLI-Paket",
+                    badge_text="Homebrew",
+                    icon_name="utilities-terminal",
+                    exec_cmd=cmd_path,
+                    scope_detail=f"Homebrew Formula ({cellar})",
+                )
+            )
+    return entries
+
+
+def collect_system_gui_apps() -> list[AppEntry]:
+    entries: list[AppEntry] = []
+    sys_dir = Path("/usr/share/applications")
+    if not sys_dir.is_dir():
+        return entries
+
+    candidates: list[tuple[Path, dict[str, str]]] = []
+    for p in sorted(sys_dir.glob("*.desktop")):
+        if p.name.startswith("kcm_"):
+            continue
+        d = parse_desktop_file(str(p))
+        if not d or d.get("Type") != "Application":
+            continue
+        if d.get("NoDisplay", "").lower() == "true" or d.get("Hidden", "").lower() == "true":
+            continue
+        candidates.append((p, d))
+
+    # Fast batch RPM ownership lookup for visible system GUI apps (~20ms)
+    rpm_map: dict[str, tuple[str, str]] = {}
+    if candidates and shutil.which("rpm"):
+        try:
+            res = subprocess.run(
+                ["rpm", "-qf", "--qf", "%{NAME}\t%{VERSION}\n"]
+                + [str(p) for p, _ in candidates],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            out_lines = res.stdout.splitlines()
+            # Only map directly if 1-to-1 line count matches; otherwise fallback gracefully
+            if len(out_lines) == len(candidates):
+                for (p, _), line in zip(candidates, out_lines):
+                    if "\t" in line and "not owned" not in line:
+                        pkg, ver = line.split("\t", 1)
+                        rpm_map[str(p)] = (pkg.strip(), ver.strip())
+        except Exception:
+            pass
+
+    for p, d in candidates:
+        name = localized_field(d, "Name") or p.stem
+        summary = localized_field(d, "Comment") or localized_field(d, "GenericName")
+        icon_name = d.get("Icon", "application-x-executable")
+        exec_cmd = d.get("Exec", "")
+        pkg_info = rpm_map.get(str(p))
+        if pkg_info:
+            pkg_name, pkg_ver = pkg_info
+            scope = f"Basis-Image RPM ({pkg_name}-{pkg_ver})"
+            ident = pkg_name
+        else:
+            pkg_ver = ""
+            ident = p.stem
+            scope = "Basis-Image (OSTree / System-Datei)"
+
+        entries.append(
+            AppEntry(
+                name=name,
+                source="system",
+                identifier=ident,
+                version=pkg_ver,
+                summary=summary,
+                badge_text="System / RPM",
+                icon_name=icon_name,
+                desktop_file=str(p),
+                exec_cmd=exec_cmd,
+                scope_detail=scope,
+            )
+        )
+    return entries
+
+
+def collect_all_rpms(existing_rpms: set[str]) -> list[AppEntry]:
+    """Optional on-demand loader for all CLI / base image RPM packages."""
+    entries: list[AppEntry] = []
+    if not shutil.which("rpm"):
+        return entries
+    try:
+        res = subprocess.run(
+            ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}\t%{SUMMARY}\n"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        for line in res.stdout.splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) < 2:
+                continue
+            pkg = parts[0].strip()
+            if pkg in existing_rpms or pkg.startswith("gpg-pubkey"):
+                continue
+            ver = parts[1].strip()
+            summary = parts[2].strip() if len(parts) > 2 else ""
+            entries.append(
+                AppEntry(
+                    name=pkg,
+                    source="system",
+                    identifier=pkg,
+                    version=ver,
+                    summary=summary,
+                    badge_text="RPM-Paket",
+                    icon_name="package-x-generic",
+                    exec_cmd=f"rpm -qi {pkg}",
+                    scope_detail=f"Basis-Image RPM-Paket ({pkg}-{ver})",
+                    is_cli_pkg=True,
+                )
+            )
+    except Exception:
+        pass
+    entries.sort(key=lambda e: e.name.lower())
+    return entries
+
+
+CSS = """
+.badge-pill {
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.82em;
+    font-weight: 700;
+}
+.badge-flatpak {
+    background-color: rgba(37, 99, 235, 0.18);
+    color: #60a5fa;
+    border: 1px solid rgba(96, 165, 250, 0.35);
+}
+.badge-distrobox {
+    background-color: rgba(147, 51, 234, 0.18);
+    color: #c084fc;
+    border: 1px solid rgba(192, 132, 252, 0.35);
+}
+.badge-brew {
+    background-color: rgba(234, 88, 12, 0.18);
+    color: #fb923c;
+    border: 1px solid rgba(251, 146, 60, 0.35);
+}
+.badge-system {
+    background-color: rgba(5, 150, 105, 0.18);
+    color: #34d399;
+    border: 1px solid rgba(52, 211, 153, 0.35);
+}
+.badge-local {
+    background-color: rgba(100, 116, 139, 0.22);
+    color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+}
+@media (prefers-color-scheme: light) {
+    .badge-flatpak { color: #1d4ed8; background-color: rgba(37, 99, 235, 0.12); }
+    .badge-distrobox { color: #7e22ce; background-color: rgba(147, 51, 234, 0.12); }
+    .badge-brew { color: #c2410c; background-color: rgba(234, 88, 12, 0.12); }
+    .badge-system { color: #047857; background-color: rgba(5, 150, 105, 0.12); }
+    .badge-local { color: #334155; background-color: rgba(100, 116, 139, 0.14); }
+}
+.filter-bar {
+    padding: 8px 14px 4px 14px;
+}
+.search-box {
+    padding: 10px 14px 4px 14px;
+}
+.detail-mono {
+    font-family: monospace;
+    font-size: 0.9em;
+}
+"""
+
+
+class AppExplorerWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application) -> None:
+        super().__init__(application=app, title="App-Quellen")
+        self.set_default_size(880, 680)
+        self.set_icon_name(APP_ID)
+
+        self.all_entries: list[AppEntry] = []
+        self.rpm_entries: list[AppEntry] = []
+        self.rpm_loaded = False
+        self.include_rpms = False
+        self.active_filter = "all"
+        self.render_limit = 200
+
+        self._setup_icon_paths()
+        self._build_ui()
+        self._setup_shortcuts()
+        self.reload_data()
+
+    def _setup_icon_paths(self) -> None:
+        display = Gdk.Display.get_default()
+        if not display:
+            return
+        theme = Gtk.IconTheme.get_for_display(display)
+        extra_paths = [
+            "/var/lib/flatpak/exports/share/icons",
+            str(Path.home() / ".local/share/flatpak/exports/share/icons"),
+            str(Path.home() / ".local/share/icons"),
+        ]
+        for p in extra_paths:
+            if os.path.isdir(p):
+                theme.add_search_path(p)
+
+    def _build_ui(self) -> None:
+        self.toast_overlay = Adw.ToastOverlay()
+        self.set_content(self.toast_overlay)
+
+        toolbar_view = Adw.ToolbarView()
+        self.toast_overlay.set_child(toolbar_view)
+
+        # HeaderBar
+        header = Adw.HeaderBar()
+        self.window_title = Adw.WindowTitle(
+            title="App-Quellen",
+            subtitle="Lade installierte Programme…",
+        )
+        header.set_title_widget(self.window_title)
+
+        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic")
+        refresh_btn.set_tooltip_text("Neu laden (F5)")
+        refresh_btn.connect("clicked", lambda *_: self.reload_data())
+        header.pack_start(refresh_btn)
+
+        self.rpm_toggle = Gtk.ToggleButton(label="+ Alle RPMs")
+        self.rpm_toggle.set_tooltip_text(
+            "Auch alle Kommandozeilen- und System-RPM-Pakete des Basis-Images einblenden"
+        )
+        self.rpm_toggle.connect("toggled", self._on_rpm_toggled)
+        header.pack_end(self.rpm_toggle)
+
+        toolbar_view.add_top_bar(header)
+
+        # Top controls: Search + Source Filter Pills
+        top_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+
+        search_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        search_wrap.add_css_class("search-box")
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_hexpand(True)
+        self.search_entry.set_placeholder_text(
+            "Programm, Paket, App-ID oder Container suchen (z. B. Anki, VS Code, dev-general, brew)…"
+        )
+        self.search_entry.connect("search-changed", lambda *_: self.refresh_list())
+        search_wrap.append(self.search_entry)
+        top_box.append(search_wrap)
+
+        filter_scroll = Gtk.ScrolledWindow()
+        filter_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        filter_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        filter_box.add_css_class("filter-bar")
+
+        self.filter_buttons: dict[str, Gtk.ToggleButton] = {}
+        filter_defs = [
+            ("all", "Alle"),
+            ("flatpak", "Flatpak"),
+            ("distrobox", "Distrobox"),
+            ("brew", "Homebrew"),
+            ("system", "System / RPM"),
+            ("local", "Lokal"),
+        ]
+        first_btn: Gtk.ToggleButton | None = None
+        for key, label in filter_defs:
+            btn = Gtk.ToggleButton(label=label)
+            if first_btn is not None:
+                btn.set_group(first_btn)
+            else:
+                first_btn = btn
+                btn.set_active(True)
+            btn.connect("toggled", self._on_filter_changed, key)
+            self.filter_buttons[key] = btn
+            filter_box.append(btn)
+
+        filter_scroll.set_child(filter_box)
+        top_box.append(filter_scroll)
+        toolbar_view.add_top_bar(top_box)
+
+        # Main scrollable list
+        self.scrolled = Gtk.ScrolledWindow()
+        self.scrolled.set_vexpand(True)
+
+        clamp = Adw.Clamp(maximum_size=900, tightening_threshold=700)
+        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        content_box.set_margin_top(10)
+        content_box.set_margin_bottom(24)
+        content_box.set_margin_start(14)
+        content_box.set_margin_end(14)
+
+        self.list_box = Gtk.ListBox()
+        self.list_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.list_box.add_css_class("boxed-list")
+        content_box.append(self.list_box)
+
+        self.more_btn = Gtk.Button(label="Weitere Einträge anzeigen")
+        self.more_btn.add_css_class("pill")
+        self.more_btn.set_halign(Gtk.Align.CENTER)
+        self.more_btn.set_visible(False)
+        self.more_btn.connect("clicked", self._on_show_more)
+        content_box.append(self.more_btn)
+
+        self.empty_status = Adw.StatusPage(
+            icon_name="system-search-symbolic",
+            title="Keine passenden Einträge",
+            description="Passe den Suchbegriff oder den Quellen-Filter oben an.",
+        )
+        self.empty_status.set_visible(False)
+        content_box.append(self.empty_status)
+
+        clamp.set_child(content_box)
+        self.scrolled.set_child(clamp)
+        toolbar_view.set_content(self.scrolled)
+
+    def _setup_shortcuts(self) -> None:
+        ctrl = Gtk.EventControllerKey()
+        ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(ctrl)
+
+    def _on_key_pressed(
+        self, _ctrl: Gtk.EventControllerKey, keyval: int, _keycode: int, state: Gdk.ModifierType
+    ) -> bool:
+        mod = state & Gtk.accelerator_get_default_mod_mask()
+        if keyval == Gdk.KEY_F5 or (mod == Gdk.ModifierType.CONTROL_MASK and keyval == Gdk.KEY_r):
+            self.reload_data()
+            return True
+        if mod == Gdk.ModifierType.CONTROL_MASK and keyval == Gdk.KEY_f:
+            self.search_entry.grab_focus()
+            return True
+        if keyval == Gdk.KEY_Escape and self.search_entry.get_text():
+            self.search_entry.set_text("")
+            return True
+        return False
+
+    def _on_filter_changed(self, btn: Gtk.ToggleButton, key: str) -> None:
+        if btn.get_active():
+            self.active_filter = key
+            self.render_limit = 200
+            self.refresh_list()
+
+    def _on_show_more(self, _btn: Gtk.Button) -> None:
+        self.render_limit += 300
+        self.refresh_list()
+
+    def _on_rpm_toggled(self, btn: Gtk.ToggleButton) -> None:
+        self.include_rpms = btn.get_active()
+        self.render_limit = 200
+        if self.include_rpms and not self.rpm_loaded:
+            self.window_title.set_subtitle("Lade alle RPM-Pakete…")
+            existing = {e.identifier for e in self.all_entries if e.source == "system"}
+
+            def worker() -> None:
+                rpms = collect_all_rpms(existing)
+                GLib.idle_add(self._finish_rpm_load, rpms)
+
+            threading.Thread(target=worker, daemon=True).start()
+        else:
+            self._update_counts()
+            self.refresh_list()
+
+    def _finish_rpm_load(self, rpms: list[AppEntry]) -> bool:
+        self.rpm_entries = rpms
+        self.rpm_loaded = True
+        self._update_counts()
+        self.refresh_list()
+        return False
+
+    def reload_data(self) -> None:
+        self.window_title.set_subtitle("Aktualisiere Quellen…")
+        self.rpm_loaded = False
+        self.rpm_entries = []
+
+        def worker() -> None:
+            flatpaks = collect_flatpaks()
+            box_states = get_distrobox_states()
+            distrobox_apps, local_apps = collect_user_and_distrobox_apps(box_states)
+            brews = collect_homebrew()
+            sys_apps = collect_system_gui_apps()
+
+            combined = flatpaks + distrobox_apps + brews + sys_apps + local_apps
+            combined.sort(key=lambda e: e.name.lower())
+
+            rpms: list[AppEntry] = []
+            if self.include_rpms:
+                existing = {e.identifier for e in sys_apps}
+                rpms = collect_all_rpms(existing)
+
+            GLib.idle_add(self._apply_loaded_data, combined, rpms)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_loaded_data(self, combined: list[AppEntry], rpms: list[AppEntry]) -> bool:
+        self.all_entries = combined
+        if self.include_rpms:
+            self.rpm_entries = rpms
+            self.rpm_loaded = True
+        self._update_counts()
+        self.refresh_list()
+        self.search_entry.grab_focus()
+        return False
+
+    def _active_pool(self) -> list[AppEntry]:
+        if self.include_rpms and self.rpm_loaded:
+            return self.all_entries + self.rpm_entries
+        return self.all_entries
+
+    def _update_counts(self) -> None:
+        pool = self._active_pool()
+        counts = {"all": len(pool), "flatpak": 0, "distrobox": 0, "brew": 0, "system": 0, "local": 0}
+        for e in pool:
+            counts[e.source] = counts.get(e.source, 0) + 1
+
+        labels = {
+            "all": f"Alle ({counts['all']})",
+            "flatpak": f"Flatpak ({counts['flatpak']})",
+            "distrobox": f"Distrobox ({counts['distrobox']})",
+            "brew": f"Homebrew ({counts['brew']})",
+            "system": f"System / RPM ({counts['system']})",
+            "local": f"Lokal ({counts['local']})",
+        }
+        for key, text in labels.items():
+            if key in self.filter_buttons:
+                self.filter_buttons[key].set_label(text)
+                if key == "local":
+                    self.filter_buttons[key].set_visible(
+                        counts["local"] > 0 or self.active_filter == "local"
+                    )
+
+        self.window_title.set_subtitle(
+            f"{counts['flatpak']} Flatpaks · {counts['distrobox']} Distrobox · "
+            f"{counts['brew']} Brew · {counts['system']} System"
+        )
+
+    def _make_icon(self, icon_str: str) -> Gtk.Image:
+        img = Gtk.Image()
+        img.set_pixel_size(32)
+        if not icon_str:
+            img.set_from_icon_name("application-x-executable")
+            return img
+
+        if os.path.isabs(icon_str) and os.path.isfile(icon_str):
+            img.set_from_file(icon_str)
+            return img
+
+        # Check exported distrobox / local icon files directly
+        local_icons = Path.home() / ".local/share/icons"
+        stem = re.sub(r"\.(png|svg|xpm)$", "", icon_str, flags=re.IGNORECASE)
+        for candidate_name in (icon_str, stem):
+            for ext in ("", ".png", ".svg", ".xpm"):
+                cand = local_icons / f"{candidate_name}{ext}"
+                if cand.is_file():
+                    img.set_from_file(str(cand))
+                    return img
+
+        display = Gdk.Display.get_default()
+        theme = Gtk.IconTheme.get_for_display(display) if display else None
+        if theme:
+            if theme.has_icon(icon_str):
+                img.set_from_icon_name(icon_str)
+                return img
+            if stem != icon_str and theme.has_icon(stem):
+                img.set_from_icon_name(stem)
+                return img
+
+        img.set_from_icon_name("application-x-executable")
+        return img
+
+    def _build_row(self, entry: AppEntry) -> Adw.ExpanderRow:
+        row = Adw.ExpanderRow()
+        row.set_title(GLib.markup_escape_text(entry.name))
+
+        sub_parts = [entry.identifier]
+        if entry.version:
+            sub_parts.append(entry.version)
+        if entry.summary and entry.summary.lower() != entry.name.lower():
+            sub_parts.append(entry.summary)
+        row.set_subtitle(GLib.markup_escape_text(" · ".join(sub_parts)))
+        row.set_subtitle_lines(1)
+
+        row.add_prefix(self._make_icon(entry.icon_name))
+
+        _, css_cls = SOURCE_META.get(entry.source, ("App", "badge-local"))
+        badge = Gtk.Label(label=entry.badge_text or entry.source)
+        badge.add_css_class("badge-pill")
+        badge.add_css_class(css_cls)
+        badge.set_valign(Gtk.Align.CENTER)
+        row.add_suffix(badge)
+
+        # Expanded detail rows
+        details = [
+            ("Quelle", entry.scope_detail),
+            ("Kennung / Paket", entry.identifier + (f" ({entry.version})" if entry.version else "")),
+        ]
+        if entry.exec_cmd:
+            details.append(("Befehl / Pfad", entry.exec_cmd))
+        if entry.data_dir:
+            exists_note = "vorhanden" if os.path.isdir(entry.data_dir) else "noch nicht angelegt"
+            details.append(("Sandbox-Datenordner", f"{entry.data_dir} ({exists_note})"))
+
+        for title, val in details:
+            if not val:
+                continue
+            drow = Adw.ActionRow()
+            drow.set_title(GLib.markup_escape_text(title))
+            drow.set_subtitle(GLib.markup_escape_text(val))
+            drow.set_subtitle_selectable(True)
+            row.add_row(drow)
+
+        # Action button bar
+        action_row = Adw.ActionRow()
+        action_row.set_title("Aktionen")
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_box.set_valign(Gtk.Align.CENTER)
+
+        if entry.desktop_file and os.path.isfile(entry.desktop_file):
+            launch_btn = Gtk.Button(label="Starten")
+            launch_btn.add_css_class("suggested-action")
+            launch_btn.connect("clicked", self._on_launch_desktop, entry)
+            btn_box.append(launch_btn)
+
+        if entry.source == "flatpak":
+            if entry.data_dir:
+                folder_btn = Gtk.Button(label="Datenordner")
+                folder_btn.set_tooltip_text("Flatpak-Sandbox-Ordner (~/.var/app/…) öffnen")
+                folder_btn.connect("clicked", self._on_open_folder, entry.data_dir)
+                btn_box.append(folder_btn)
+
+            perm_btn = Gtk.Button(label="Berechtigungen")
+            perm_btn.set_tooltip_text("KDE Flatpak-Berechtigungen öffnen")
+            perm_btn.connect("clicked", self._on_open_flatpak_perms, entry.identifier)
+            btn_box.append(perm_btn)
+
+        if entry.source == "distrobox" and entry.container_name:
+            term_btn = Gtk.Button(label="Container-Terminal")
+            term_btn.connect("clicked", self._on_open_distrobox_term, entry.container_name)
+            btn_box.append(term_btn)
+
+        copy_btn = Gtk.Button(label="ID kopieren")
+        copy_btn.connect("clicked", self._on_copy_text, entry.identifier)
+        btn_box.append(copy_btn)
+
+        action_row.add_suffix(btn_box)
+        row.add_row(action_row)
+        return row
+
+    def refresh_list(self) -> None:
+        # Clear current rows
+        while (child := self.list_box.get_first_child()) is not None:
+            self.list_box.remove(child)
+
+        query_tokens = self.search_entry.get_text().strip().lower().split()
+        pool = self._active_pool()
+
+        matched: list[AppEntry] = []
+        for e in pool:
+            if self.active_filter != "all" and e.source != self.active_filter:
+                continue
+            if query_tokens and not all(tok in e.search_blob for tok in query_tokens):
+                continue
+            matched.append(e)
+
+        # Keep GUI apps above pure RPM library packages when searching all
+        matched.sort(key=lambda e: (e.is_cli_pkg, e.name.lower()))
+
+        shown = matched[: self.render_limit]
+        for e in shown:
+            self.list_box.append(self._build_row(e))
+
+        has_items = len(shown) > 0
+        self.list_box.set_visible(has_items)
+        self.empty_status.set_visible(not has_items)
+
+        remaining = len(matched) - len(shown)
+        if remaining > 0:
+            self.more_btn.set_label(f"Weitere {remaining} Einträge anzeigen")
+            self.more_btn.set_visible(True)
+        else:
+            self.more_btn.set_visible(False)
+
+    def _toast(self, msg: str) -> None:
+        self.toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def _on_launch_desktop(self, _btn: Gtk.Button, entry: AppEntry) -> None:
+        try:
+            info = Gio.DesktopAppInfo.new_from_filename(entry.desktop_file)
+            if info:
+                info.launch([], None)
+                self._toast(f"Starte {entry.name}…")
+                return
+        except Exception as exc:
+            self._toast(f"Fehler beim Starten: {exc}")
+
+    def _on_open_folder(self, _btn: Gtk.Button, folder: str) -> None:
+        target = folder if os.path.isdir(folder) else str(Path(folder).parent)
+        if os.path.isdir(target):
+            Gio.AppInfo.launch_default_for_uri(Path(target).as_uri(), None)
+            if target != folder:
+                self._toast("App hatte noch keinen eigenen Ordner – öffne ~/.var/app")
+        else:
+            self._toast("Ordner existiert noch nicht")
+
+    def _on_open_flatpak_perms(self, _btn: Gtk.Button, _app_id: str) -> None:
+        if shutil.which("systemsettings"):
+            subprocess.Popen(["systemsettings", "kcm_flatpak"])
+            self._toast("Öffne KDE Flatpak-Berechtigungen…")
+        else:
+            self._toast("KDE Systemeinstellungen nicht gefunden")
+
+    def _on_open_distrobox_term(self, _btn: Gtk.Button, container: str) -> None:
+        for term, flag in (("konsole", "-e"), ("ptyxis", "--"), ("xdg-terminal-exec", "")):
+            if shutil.which(term):
+                cmd = [term] + ([flag] if flag else []) + ["distrobox", "enter", container]
+                subprocess.Popen(cmd)
+                self._toast(f"Öffne Terminal in {container}…")
+                return
+        self._toast("Kein Terminal-Emulator gefunden")
+
+    def _on_copy_text(self, _btn: Gtk.Button, text: str) -> None:
+        display = Gdk.Display.get_default()
+        if display:
+            display.get_clipboard().set(text)
+            self._toast(f"Kopiert: {text}")
+
+
+class AppExplorerApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        Gtk.Window.set_default_icon_name(APP_ID)
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        display = Gdk.Display.get_default()
+        if display:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    def do_activate(self) -> None:
+        win = self.props.active_window
+        if not win:
+            win = AppExplorerWindow(self)
+        win.present()
+
+
+def main() -> int:
+    GLib.set_prgname(APP_ID)
+    GLib.set_application_name("App-Quellen")
+    app = AppExplorerApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
