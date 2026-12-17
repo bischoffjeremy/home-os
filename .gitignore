@@ -5,3 +5,4 @@ qcow2/
 
 # Never commit the cosign private key (stored as GitHub secret SIGNING_SECRET)
 cosign.key
+__pycache__/
